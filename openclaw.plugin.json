@@ -1,0 +1,74 @@
+{
+  "id": "openclaw-memory-plugin",
+  "name": "Idle Memory Flush",
+  "description": "Detects idle agent sessions and flushes conversation memory to markdown files, then reindexes RAG",
+  "version": "1.0.0",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "default": true
+      },
+      "pollIntervalMs": {
+        "type": "number",
+        "default": 60000,
+        "minimum": 10000
+      },
+      "defaultIdleMinutes": {
+        "type": "number",
+        "default": 30,
+        "minimum": 1
+      },
+      "flushModel": {
+        "type": "string",
+        "default": "haiku"
+      },
+      "flushPrompt": {
+        "type": "string",
+        "default": "Review the recent conversation context. Write a concise summary of key decisions, facts, and context to memory/{date}.md (append mode). If nothing meaningful to store, reply with NO_REPLY."
+      },
+      "flushSystemPrompt": {
+        "type": "string",
+        "default": "You are a memory flush assistant. Your job is to review conversation context and write durable notes to memory files. Be concise. Use append mode. Reply NO_REPLY if there is nothing worth storing."
+      },
+      "reindexAfterFlush": {
+        "type": "boolean",
+        "default": true
+      },
+      "flushTimeoutMs": {
+        "type": "number",
+        "default": 120000,
+        "minimum": 10000
+      },
+      "perAgent": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "idleMinutes": {
+              "type": "number",
+              "minimum": 1
+            }
+          }
+        }
+      }
+    }
+  },
+  "uiHints": {
+    "enabled": { "label": "Enable idle memory flush" },
+    "pollIntervalMs": { "label": "Poll interval (ms)", "advanced": true },
+    "defaultIdleMinutes": { "label": "Default idle threshold (minutes)" },
+    "flushModel": { "label": "Model for flush subagent" },
+    "flushPrompt": { "label": "Flush prompt template", "advanced": true },
+    "flushSystemPrompt": { "label": "Flush system prompt", "advanced": true },
+    "reindexAfterFlush": { "label": "Reindex RAG after flush" },
+    "flushTimeoutMs": { "label": "Flush timeout (ms)", "advanced": true },
+    "perAgent": { "label": "Per-agent overrides" }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "openclaw-memory-plugin",
+  "version": "1.0.0",
+  "description": "Idle memory flush plugin for OpenClaw - detects idle sessions and writes memory summaries",
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  },
+  "license": "MIT"
+}
