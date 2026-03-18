@@ -159,7 +159,7 @@ const DEFAULT_CONFIG: PluginConfig = {
   defaultIdleMinutes: 30,
   flushModel: "haiku",
   flushPrompt:
-    "Review the recent conversation context. Write a concise summary of key decisions, facts, and context to memory/{date}.md (append mode). If nothing meaningful to store, reply with NO_REPLY.",
+    "Review the recent conversation context. Write a concise summary of key decisions, facts, and context to memory/{date}.md (append mode). You MUST write a summary to memory/'${dateStr}'.md when conversation context is provided above. Only reply NO_REPLY if the context section above is completely empty.",
   flushSystemPrompt:
     "You are a memory flush assistant. Your job is to review conversation context and write durable notes to memory files. Be concise. Use append mode. Reply NO_REPLY if there is nothing worth storing.",
   reindexAfterFlush: true,
@@ -245,8 +245,15 @@ async function extractConversationContext(
 
   try {
     const sessionKey = `agent:${agentId}:main`;
-    const messages: SessionMessage[] =
+    const result: any =
       await api.runtime.subagent.getSessionMessages({ sessionKey, limit });
+    
+    // getSessionMessages returns { messages: [...] } — destructure properly
+    const messages: SessionMessage[] = Array.isArray(result) ? result : (result?.messages ?? []);
+
+    logger.info(
+      `[idle-memory-flush] Extracted ${messages.length} messages from session context for agent ${agentId}`
+    );
 
     if (!messages || messages.length === 0) {
       return "";
@@ -323,7 +330,7 @@ function buildFlushMessage(
     context,
     "---",
     "",
-    `Review this conversation and write a concise summary of key decisions, facts, context, and any important information to memory/${dateStr}.md (append mode). If nothing meaningful to store, reply with NO_REPLY.`,
+    `Review this conversation and write a concise summary of key decisions, facts, context, and any important information to memory/${dateStr}.md (append mode). You MUST write a summary to memory/'${dateStr}'.md when conversation context is provided above. Only reply NO_REPLY if the context section above is completely empty.`,
   ].join("\n");
 }
 
@@ -556,6 +563,9 @@ async function tickAgent(
   try {
     // 9a. Extract conversation context from main session
     const context = await extractConversationContext(api, agentId, logger);
+    logger.info(
+      `[idle-memory-flush] Context for agent ${agentId}: ${context.length} chars`
+    );
     const flushMessage = buildFlushMessage(agentId, context, cfg.flushPrompt);
 
     // 9b. Run subagent with injected context
