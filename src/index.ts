@@ -76,6 +76,20 @@ interface SubagentWaitResult {
   error?: string;
 }
 
+/** A content block inside a session message. */
+interface MessageContentBlock {
+  type: string; // "text" | "thinking" | "toolCall" | "toolResult" | ...
+  text?: string;
+  [key: string]: unknown;
+}
+
+/** A message from the session transcript. */
+interface SessionMessage {
+  role: "user" | "assistant" | "system";
+  content: string | MessageContentBlock[];
+  [key: string]: unknown;
+}
+
 interface PluginApi {
   id: string;
   config: any;
@@ -101,6 +115,10 @@ interface PluginApi {
         sessionKey: string;
         deleteTranscript?: boolean;
       }) => Promise<void>;
+      getSessionMessages?: (params: {
+        sessionKey: string;
+        limit?: number;
+      }) => Promise<SessionMessage[]>;
     };
   };
   logger: PluginLogger;
@@ -198,6 +216,115 @@ function todayDateStr(): string {
 
 function resolveFlushPrompt(template: string): string {
   return template.replace(/\{date\}/g, todayDateStr());
+}
+
+// ---------------------------------------------------------------------------
+// Conversation context extraction
+// ---------------------------------------------------------------------------
+
+const CONTEXT_MAX_CHARS = 4000;
+
+/**
+ * Extract recent conversation context from the main agent session.
+ * Reads messages via the subagent API, filters to user/assistant text blocks,
+ * and builds a compact transcript. Returns empty string on failure.
+ */
+async function extractConversationContext(
+  api: PluginApi,
+  agentId: string,
+  logger: PluginLogger,
+  limit: number = 30
+): Promise<string> {
+  // Guard: getSessionMessages may not be available in all runtime versions
+  if (typeof api.runtime.subagent.getSessionMessages !== "function") {
+    logger.warn(
+      `[idle-memory-flush] getSessionMessages not available — flushing without conversation context for agent ${agentId}`
+    );
+    return "";
+  }
+
+  try {
+    const sessionKey = `agent:${agentId}:main`;
+    const messages: SessionMessage[] =
+      await api.runtime.subagent.getSessionMessages({ sessionKey, limit });
+
+    if (!messages || messages.length === 0) {
+      return "";
+    }
+
+    const lines: string[] = [];
+    let totalLen = 0;
+
+    for (const msg of messages) {
+      // Only keep user and assistant messages
+      if (msg.role !== "user" && msg.role !== "assistant") continue;
+
+      const prefix = msg.role === "user" ? "[user]" : "[assistant]";
+      let text = "";
+
+      if (typeof msg.content === "string") {
+        text = msg.content;
+      } else if (Array.isArray(msg.content)) {
+        // Extract only text blocks (ignore thinking, toolCall, toolResult, etc.)
+        const textParts = msg.content
+          .filter((block) => block.type === "text" && typeof block.text === "string")
+          .map((block) => block.text as string);
+        text = textParts.join("\n");
+      }
+
+      if (!text.trim()) continue;
+
+      const line = `${prefix} ${text.trim()}`;
+
+      // Check if adding this line would exceed the character budget
+      if (totalLen + line.length + 1 > CONTEXT_MAX_CHARS) {
+        // Add truncated remainder if there's room
+        const remaining = CONTEXT_MAX_CHARS - totalLen - 1;
+        if (remaining > 50) {
+          lines.push(`${line.slice(0, remaining)}…`);
+        }
+        break;
+      }
+
+      lines.push(line);
+      totalLen += line.length + 1; // +1 for newline
+    }
+
+    return lines.join("\n");
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.warn(
+      `[idle-memory-flush] Failed to extract conversation context for agent ${agentId}: ${msg} — flushing without context`
+    );
+    return "";
+  }
+}
+
+/**
+ * Build the flush message, optionally injecting conversation context.
+ */
+function buildFlushMessage(
+  agentId: string,
+  context: string,
+  flushPromptTemplate: string
+): string {
+  const dateStr = todayDateStr();
+  const basePrompt = flushPromptTemplate.replace(/\{date\}/g, dateStr);
+
+  if (!context) {
+    // Fallback: no context available, use the base prompt as-is
+    return basePrompt;
+  }
+
+  return [
+    `Here is the recent conversation context for agent "${agentId}":`,
+    "",
+    "---",
+    context,
+    "---",
+    "",
+    `Review this conversation and write a concise summary of key decisions, facts, context, and any important information to memory/${dateStr}.md (append mode). If nothing meaningful to store, reply with NO_REPLY.`,
+  ].join("\n");
 }
 
 function resolveAgentIdleMinutes(
@@ -427,10 +554,14 @@ async function tickAgent(
   );
 
   try {
-    // 9a. Run subagent
+    // 9a. Extract conversation context from main session
+    const context = await extractConversationContext(api, agentId, logger);
+    const flushMessage = buildFlushMessage(agentId, context, cfg.flushPrompt);
+
+    // 9b. Run subagent with injected context
     const result: SubagentRunResult = await api.runtime.subagent.run({
       sessionKey,
-      message: resolveFlushPrompt(cfg.flushPrompt),
+      message: flushMessage,
       extraSystemPrompt: cfg.flushSystemPrompt,
       deliver: false,
       lane: "idle-memory-flush",
@@ -440,7 +571,7 @@ async function tickAgent(
     state = { ...state, lastFlushRunId: result.runId };
     writeState(pluginStateDir, agentId, state);
 
-    // 9b. Wait for completion
+    // 9c. Wait for completion
     const waitResult: SubagentWaitResult = await api.runtime.subagent.waitForRun({
       runId: result.runId,
       timeoutMs: cfg.flushTimeoutMs,
@@ -458,7 +589,7 @@ async function tickAgent(
       logger.info(`[idle-memory-flush] Flush completed for agent ${agentId}`);
     }
 
-    // 9c. Cleanup flush session
+    // 9d. Cleanup flush session
     try {
       await api.runtime.subagent.deleteSession({
         sessionKey,
@@ -468,12 +599,12 @@ async function tickAgent(
       // Non-critical
     }
 
-    // 9d. Reindex if enabled
+    // 9e. Reindex if enabled
     if (cfg.reindexAfterFlush && waitResult.status === "ok") {
       await reindexAgent(agentId, logger);
     }
 
-    // 9e. Transition to FLUSHED
+    // 9f. Transition to FLUSHED
     state = {
       ...state,
       state: "FLUSHED",
@@ -705,9 +836,13 @@ export default function register(api: PluginApi): void {
         // Fire and forget — don't block the command response
         (async () => {
           try {
+            // Extract conversation context before flushing
+            const context = await extractConversationContext(api, agentId, api.logger);
+            const flushMessage = buildFlushMessage(agentId, context, cfg.flushPrompt);
+
             const result = await api.runtime.subagent.run({
               sessionKey,
-              message: resolveFlushPrompt(cfg.flushPrompt),
+              message: flushMessage,
               extraSystemPrompt: cfg.flushSystemPrompt,
               deliver: false,
               lane: "idle-memory-flush",
